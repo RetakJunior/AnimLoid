@@ -336,6 +336,21 @@ class TestDatabaseAndAnimecixAccount(unittest.TestCase):
                 )
                 ok_down, _msg_down = fresh_cloud.restore_from_github_gist(token="ghp_test", gist_id="gist_123")
                 self.assertTrue(ok_down)
+
+            with patch("weeb_cli.services.cloud_sync.requests.post") as mock_post:
+                mock_post.return_value = _FakeResponse(
+                    200,
+                    {"device_code": "dev_123", "user_code": "ABCD-1234", "verification_uri": "https://github.com/login/device"},
+                )
+                ok_df, _msg_df, df_data = fresh_cloud.start_github_device_flow(client_id="cid_test")
+                self.assertTrue(ok_df)
+                self.assertEqual(df_data["user_code"], "ABCD-1234")
+
+                mock_post.return_value = _FakeResponse(200, {"access_token": "gho_auto_tok"})
+                st, tok = fresh_cloud.poll_github_device_token("dev_123", client_id="cid_test")
+                self.assertEqual(st, "authorized")
+                self.assertEqual(tok, "gho_auto_tok")
+                self.assertEqual(fresh_db.get_config("cloud_github_token"), "gho_auto_tok")
         finally:
             fresh_db.close_all_connections()
 

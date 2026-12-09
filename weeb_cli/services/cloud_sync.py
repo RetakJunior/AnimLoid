@@ -16,6 +16,16 @@ GIST_TOKEN_KEY = "cloud_github_token"
 GIST_ID_KEY = "cloud_github_gist_id"
 CLOUD_LAST_SYNC_KEY = "cloud_last_sync_at"
 CLOUD_AUTO_SYNC_KEY = "cloud_auto_sync"
+def _ssl_verify():
+    """Return certifi CA bundle path when available (fixes PyInstaller SSL verification)."""
+    try:
+        import certifi
+        ca_path = certifi.where()
+        if ca_path and Path(ca_path).exists():
+            return ca_path
+    except Exception:
+        pass
+    return True
 
 SYNCED_CONFIG_KEYS = (
     "theme",
@@ -124,6 +134,71 @@ class CloudSyncService:
             self.db.set_config(GIST_ID_KEY, gist_id.strip())
         self.db.set_config(CLOUD_AUTO_SYNC_KEY, bool(auto_sync))
 
+    @staticmethod
+    def get_github_new_token_url() -> str:
+        return "https://github.com/settings/tokens/new?scopes=gist&description=AnimLoid+Cloud+Backup"
+
+    def auto_connect_and_sync_github(self, token: str) -> Tuple[bool, str, str]:
+        """Save GitHub token, enable auto-sync, merge any existing Gist backup, and upload."""
+        tok = (token or "").strip()
+        if not tok:
+            return False, "Geçerli bir GitHub token bulunamadı.", ""
+        self.save_github_config(tok, self.db.get_config(GIST_ID_KEY) or "", auto_sync=True)
+        # Try restoring/merging existing cloud backup first so nothing is overwritten
+        self.restore_from_github_gist(token=tok)
+        return self.backup_to_github_gist(token=tok)
+
+    def start_github_device_flow(self, client_id: Optional[str] = None) -> Tuple[bool, str, Optional[Dict[str, Any]]]:
+        cid = (client_id or self.db.get_config("cloud_github_client_id") or "").strip()
+        if not cid:
+            return False, "GitHub OAuth App Client ID tanımlı değil.", None
+        try:
+            resp = requests.post(
+                "https://github.com/login/device/code",
+                headers={"Accept": "application/json"},
+                data={"client_id": cid, "scope": "gist"},
+                timeout=12,
+                verify=_ssl_verify(),
+            )
+            if resp.status_code != 200:
+                return False, f"GitHub Device Flow başlatılamadı ({resp.status_code}).", None
+            data = resp.json()
+            if not data.get("device_code") or not data.get("user_code"):
+                return False, data.get("error_description") or "Geçersiz GitHub yanıtı.", None
+            return True, "Kod hazır.", data
+        except Exception as exc:
+            return False, f"Bağlantı hatası: {exc}", None
+
+    def poll_github_device_token(self, device_code: str, client_id: Optional[str] = None) -> Tuple[str, str]:
+        cid = (client_id or self.db.get_config("cloud_github_client_id") or "").strip()
+        try:
+            resp = requests.post(
+                "https://github.com/login/oauth/access_token",
+                headers={"Accept": "application/json"},
+                data={
+                    "client_id": cid,
+                    "device_code": device_code,
+                    "grant_type": "urn:ietf:params:oauth:grant-type:device_code",
+                },
+                timeout=12,
+                verify=_ssl_verify(),
+            )
+            data = resp.json()
+            if data.get("access_token"):
+                tok = str(data["access_token"])
+                self.db.set_config(GIST_TOKEN_KEY, tok)
+                return "authorized", tok
+            err = data.get("error") or ""
+            if err == "authorization_pending":
+                return "pending", ""
+            if err == "slow_down":
+                return "slow_down", ""
+            if err in ("expired_token", "access_denied"):
+                return "expired", data.get("error_description") or "Oturum süresi doldu veya iptal edildi."
+            return "error", data.get("error_description") or err or "Bilinmeyen hata."
+        except Exception as exc:
+            return "error", str(exc)
+
     def backup_to_github_gist(self, token: Optional[str] = None, gist_id: Optional[str] = None) -> Tuple[bool, str, str]:
         cfg = self.get_github_config()
         tok = (token if token is not None else cfg["token"]).strip()
@@ -151,11 +226,29 @@ class CloudSyncService:
                 gid = self._find_existing_backup_gist(headers) or ""
 
             if gid:
-                resp = requests.patch(f"https://api.github.com/gists/{gid}", headers=headers, json=body, timeout=15)
+                resp = requests.patch(
+                    f"https://api.github.com/gists/{gid}",
+                    headers=headers,
+                    json=body,
+                    timeout=15,
+                    verify=_ssl_verify(),
+                )
                 if resp.status_code == 404:
-                    resp = requests.post("https://api.github.com/gists", headers=headers, json=body, timeout=15)
+                    resp = requests.post(
+                        "https://api.github.com/gists",
+                        headers=headers,
+                        json=body,
+                        timeout=15,
+                        verify=_ssl_verify(),
+                    )
             else:
-                resp = requests.post("https://api.github.com/gists", headers=headers, json=body, timeout=15)
+                resp = requests.post(
+                    "https://api.github.com/gists",
+                    headers=headers,
+                    json=body,
+                    timeout=15,
+                    verify=_ssl_verify(),
+                )
 
             if resp.status_code not in (200, 201):
                 return False, f"GitHub Gist hatası ({resp.status_code}): Token veya 'gist' yetkisini kontrol edin.", gid
@@ -187,7 +280,12 @@ class CloudSyncService:
             if not gid:
                 return False, "Bu hesapta kayıtlı 'animloid-cloud-backup.json' Gist yedeği bulunamadı."
 
-            resp = requests.get(f"https://api.github.com/gists/{gid}", headers=headers, timeout=15)
+            resp = requests.get(
+                f"https://api.github.com/gists/{gid}",
+                headers=headers,
+                timeout=15,
+                verify=_ssl_verify(),
+            )
             if resp.status_code != 200:
                 return False, f"Gist okunamadı ({resp.status_code})."
 
@@ -208,7 +306,12 @@ class CloudSyncService:
 
     def _find_existing_backup_gist(self, headers: Dict[str, str]) -> Optional[str]:
         try:
-            resp = requests.get("https://api.github.com/gists?per_page=30", headers=headers, timeout=12)
+            resp = requests.get(
+                "https://api.github.com/gists?per_page=30",
+                headers=headers,
+                timeout=12,
+                verify=_ssl_verify(),
+            )
             if resp.status_code != 200:
                 return None
             for g in resp.json():

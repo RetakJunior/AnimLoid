@@ -369,7 +369,7 @@ class AnimecixAccountService:
         lists = account.get("lists")
         return lists if isinstance(lists, list) else []
 
-    def get_recent_watches(self, limit: int = 10) -> List[Dict[str, Any]]:
+    def get_recent_watches(self, limit: int = 0) -> List[Dict[str, Any]]:
         """Combine remote AnimeciX watches and local watch progress sorted by recency."""
         combined: Dict[str, Dict[str, Any]] = {}
 
@@ -412,7 +412,7 @@ class AnimecixAccountService:
 
         entries = list(combined.values())
         entries.sort(key=lambda x: x.get("watched_at") or "", reverse=True)
-        return entries[:limit]
+        return entries[:limit] if limit and limit > 0 else entries
 
     def _fetch_profile_activity_and_stats(
         self, session, account: Dict[str, Any]
@@ -438,6 +438,60 @@ class AnimecixAccountService:
             }
 
             watches: List[Dict[str, Any]] = []
+            seen_ids = set()
+
+            # 1) Paginate /secure/history/continue?page=0,1,2... while has_more is True
+            try:
+                for page_num in range(40):
+                    cont_resp = session.get(
+                        f"{ANIMECHIX_BASE_URL}/secure/history/continue?page={page_num}&limit=50",
+                        headers=headers,
+                        timeout=12,
+                    )
+                    if cont_resp.status_code != 200:
+                        break
+                    cont_json = self._safe_json(cont_resp)
+                    if not isinstance(cont_json, dict):
+                        break
+                    page_items = cont_json.get("items") or []
+                    added_on_page = 0
+                    for item in page_items:
+                        if not isinstance(item, dict):
+                            continue
+                        t = item.get("title") if isinstance(item.get("title"), dict) else {}
+                        item_id = t.get("id")
+                        name = t.get("name") or t.get("title")
+                        if not item_id or not name or str(item_id) in seen_ids:
+                            continue
+                        seen_ids.add(str(item_id))
+                        added_on_page += 1
+                        last = item.get("last") if isinstance(item.get("last"), dict) else {}
+                        target = item.get("target") if isinstance(item.get("target"), dict) else {}
+                        ep_num = int(last.get("episode_num") or target.get("episode_num") or 1)
+                        raw_ts = last.get("watched_at")
+                        watched_at = ""
+                        if isinstance(raw_ts, (int, float)) and raw_ts > 0:
+                            ts = raw_ts / 1000.0 if raw_ts > 1e12 else float(raw_ts)
+                            try:
+                                watched_at = datetime.fromtimestamp(ts).isoformat()
+                            except Exception:
+                                watched_at = ""
+                        watches.append({
+                            "id": str(item_id),
+                            "slug": str(item_id),
+                            "title": str(name),
+                            "episode_number": ep_num,
+                            "total_episodes": int(t.get("episode_count") or item.get("season_episode_count") or 0),
+                            "watched_at": watched_at,
+                            "cover": self._normalize_cover(t.get("poster") or target.get("poster")),
+                            "source": "animecix",
+                        })
+                    if not cont_json.get("has_more") or added_on_page == 0:
+                        break
+            except Exception as exc:
+                logger.debug(f"AnimeciX history/continue fetch failed: {exc}")
+
+            # 2) Also merge user.lastActivity
             last_activity = user.get("lastActivity")
             if isinstance(last_activity, list):
                 for entry in last_activity:
@@ -445,8 +499,9 @@ class AnimecixAccountService:
                         continue
                     item_id = entry.get("id")
                     name = entry.get("name") or entry.get("title")
-                    if not item_id or not name:
+                    if not item_id or not name or str(item_id) in seen_ids:
                         continue
+                    seen_ids.add(str(item_id))
                     videos = entry.get("videos") if isinstance(entry.get("videos"), list) else []
                     first_vid = videos[0] if videos and isinstance(videos[0], dict) else {}
                     ep_num = int(first_vid.get("episode_num") or entry.get("episode_number") or 1)

@@ -51,6 +51,23 @@ class _ImageWorkerReaper(QObject):
 _IMAGE_WORKER_REAPER = _ImageWorkerReaper()
 
 
+def _safe_emit(signal, *args):
+    """Emit a Qt signal safely, ignoring deleted C++ signal objects during shutdown."""
+    try:
+        signal.emit(*args)
+    except RuntimeError:
+        pass
+
+
+def shutdown_workers():
+    """Cancel queued image tasks and wait briefly on app exit."""
+    try:
+        _IMAGE_POOL.clear()
+        _IMAGE_POOL.waitForDone(1000)
+    except Exception:
+        pass
+
+
 def start_image_worker(worker):
     """Run image requests in a small shared pool, not one thread per card."""
     with _IMAGE_CACHE_LOCK:
@@ -121,7 +138,7 @@ class ImageLoaderWorker(QRunnable):
         try:
             self._load()
         finally:
-            self.signals.finished.emit(self)
+            _safe_emit(self.signals.finished, self)
 
     def _load(self):
         width = self.target_size.width() if self.target_size else 0
@@ -130,7 +147,7 @@ class ImageLoaderWorker(QRunnable):
         cache_key = (url, width, height)
         try:
             if not url:
-                self.signals.image_failed.emit(self.url)
+                _safe_emit(self.signals.image_failed, self.url)
                 return
 
             with _IMAGE_CACHE_LOCK:
@@ -138,7 +155,7 @@ class ImageLoaderWorker(QRunnable):
                 if cached_image is not None:
                     _IMAGE_CACHE.move_to_end(cache_key)
             if cached_image is not None:
-                self.signals.image_loaded.emit(self.url, cached_image)
+                _safe_emit(self.signals.image_loaded, self.url, cached_image)
                 return
 
             disk_path = self._disk_cache_path(url, width, height)
@@ -149,17 +166,17 @@ class ImageLoaderWorker(QRunnable):
                     _IMAGE_CACHE.move_to_end(cache_key)
                     while len(_IMAGE_CACHE) > _IMAGE_CACHE_LIMIT:
                         _IMAGE_CACHE.popitem(last=False)
-                self.signals.image_loaded.emit(self.url, disk_image)
+                _safe_emit(self.signals.image_loaded, self.url, disk_image)
                 return
 
             response = self._download(url)
             if response is None or response.status_code != 200 or len(response.content) > 15 * 1024 * 1024:
-                self.signals.image_failed.emit(self.url)
+                _safe_emit(self.signals.image_failed, self.url)
                 return
 
             image = QImage()
             if not response.content or not image.loadFromData(response.content):
-                self.signals.image_failed.emit(self.url)
+                _safe_emit(self.signals.image_failed, self.url)
                 return
             if width > 0 and height > 0:
                 image = image.scaled(QSize(width, height), Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation)
@@ -172,9 +189,9 @@ class ImageLoaderWorker(QRunnable):
                 _IMAGE_CACHE.move_to_end(cache_key)
                 while len(_IMAGE_CACHE) > _IMAGE_CACHE_LIMIT:
                     _IMAGE_CACHE.popitem(last=False)
-            self.signals.image_loaded.emit(self.url, image)
+            _safe_emit(self.signals.image_loaded, self.url, image)
         except Exception:
-            self.signals.image_failed.emit(self.url)
+            _safe_emit(self.signals.image_failed, self.url)
 
     @staticmethod
     def _disk_cache_path(url: str, width: int, height: int) -> Path:
@@ -475,7 +492,10 @@ class CloudBackupWorker(QThread):
 
     def run(self):
         try:
-            if self.action == "gist_backup":
+            if self.action == "gist_auto_connect":
+                ok, msg, gid = cloud_sync.auto_connect_and_sync_github(self.token)
+                self.finished_with_result.emit(ok, msg, gid)
+            elif self.action == "gist_backup":
                 ok, msg, gid = cloud_sync.backup_to_github_gist(self.token, self.gist_id)
                 self.finished_with_result.emit(ok, msg, gid)
             elif self.action == "gist_restore":
@@ -488,3 +508,47 @@ class CloudBackupWorker(QThread):
                 self.finished_with_result.emit(False, "Bilinmeyen işlem.", "")
         except Exception as exc:
             self.finished_with_result.emit(False, str(exc), "")
+
+
+class GitHubDeviceFlowWorker(QThread):
+    code_ready = pyqtSignal(str, str)
+    finished_with_result = pyqtSignal(bool, str, str)
+
+    def __init__(self, client_id: str = ""):
+        super().__init__()
+        self.client_id = client_id
+        self._cancelled = False
+
+    def cancel(self):
+        self._cancelled = True
+
+    def run(self):
+        ok, msg, data = cloud_sync.start_github_device_flow(self.client_id or None)
+        if not ok or not data:
+            self.finished_with_result.emit(False, msg, "")
+            return
+
+        user_code = str(data["user_code"])
+        verify_url = str(data.get("verification_uri") or "https://github.com/login/device")
+        device_code = str(data["device_code"])
+        interval = max(5, int(data.get("interval") or 5))
+        expires_in = int(data.get("expires_in") or 300)
+        self.code_ready.emit(user_code, verify_url)
+
+        deadline = time.monotonic() + min(expires_in, 300)
+        while not self._cancelled and time.monotonic() < deadline:
+            time.sleep(interval)
+            if self._cancelled:
+                return
+            status, payload = cloud_sync.poll_github_device_token(device_code, self.client_id or None)
+            if status == "authorized":
+                self.finished_with_result.emit(True, "GitHub hesabı başarıyla bağlandı!", payload)
+                return
+            if status == "slow_down":
+                interval += 5
+            elif status in ("expired", "error"):
+                self.finished_with_result.emit(False, payload, "")
+                return
+
+        if not self._cancelled:
+            self.finished_with_result.emit(False, "Onay süresi doldu. Tekrar deneyin.", "")

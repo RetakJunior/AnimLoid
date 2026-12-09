@@ -18,7 +18,7 @@ from PyQt5.QtGui import QIcon, QCursor, QPixmap, QPainter, QPainterPath
 
 from weeb_cli.config import config
 from weeb_cli.gui.styles import DEFAULT_THEME, apply_app_theme
-from weeb_cli.gui.workers import CloudBackupWorker, start_background_worker
+from weeb_cli.gui.workers import CloudBackupWorker, start_background_worker, shutdown_workers
 from weeb_cli.services.animecix_account import animecix_account
 from weeb_cli.services.cloud_sync import cloud_sync
 from weeb_cli.gui.views.home_view import HomeView
@@ -135,7 +135,7 @@ class AnimLoidApp(QMainWindow):
         app_title.setObjectName("LogoTitle")
         title_box.addWidget(app_title)
 
-        app_sub = QLabel("v2.7.5 • Anime izle")
+        app_sub = QLabel("v2.7.6 • Anime izle")
         app_sub.setObjectName("LogoSubtitle")
         title_box.addWidget(app_sub)
 
@@ -334,6 +334,7 @@ def run_gui():
 
         app = QApplication(sys.argv)
         app.setStyle("Fusion")
+        app.aboutToQuit.connect(shutdown_workers)
         active_theme = config.get("theme", DEFAULT_THEME) or DEFAULT_THEME
         apply_app_theme(app, active_theme)
 

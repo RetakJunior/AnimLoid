@@ -31,6 +31,9 @@ class HomeView(QWidget):
         self._results = []
         self._columns = 0
         self._last_continue_sig = None
+        self._continue_entries = []
+        self._continue_page = 0
+        self._continue_per_page = 4
         self._build_ui()
         QTimer.singleShot(0, self.refresh_recommendations)
 
@@ -83,10 +86,28 @@ class HomeView(QWidget):
         continue_layout.setContentsMargins(0, 0, 0, 0)
         continue_layout.setSpacing(8)
         continue_header = QHBoxLayout()
-        continue_title = QLabel("İzlemeye Devam Et")
+        continue_title = QLabel("Kaldığın Yerden Devam Et")
         continue_title.setObjectName("SectionTitle")
         continue_header.addWidget(continue_title)
+        self.continue_page_lbl = QLabel("")
+        self.continue_page_lbl.setObjectName("MutedLabel")
+        continue_header.addWidget(self.continue_page_lbl)
         continue_header.addStretch()
+
+        self.continue_prev_btn = QPushButton("‹")
+        self.continue_prev_btn.setProperty("class", "SecondaryButton")
+        self.continue_prev_btn.setFixedSize(32, 28)
+        self.continue_prev_btn.setCursor(QCursor(Qt.PointingHandCursor))
+        self.continue_prev_btn.clicked.connect(lambda: self._step_continue_page(-1))
+        continue_header.addWidget(self.continue_prev_btn)
+
+        self.continue_next_btn = QPushButton("›")
+        self.continue_next_btn.setProperty("class", "SecondaryButton")
+        self.continue_next_btn.setFixedSize(32, 28)
+        self.continue_next_btn.setCursor(QCursor(Qt.PointingHandCursor))
+        self.continue_next_btn.clicked.connect(lambda: self._step_continue_page(1))
+        continue_header.addWidget(self.continue_next_btn)
+
         continue_layout.addLayout(continue_header)
         self.continue_row = QHBoxLayout()
         self.continue_row.setSpacing(8)
@@ -166,30 +187,67 @@ class HomeView(QWidget):
     def _on_sort_changed(self, _index):
         self.refresh_recommendations(force_refresh=True)
 
+    def _step_continue_page(self, delta: int):
+        total = len(self._continue_entries)
+        if total == 0:
+            return
+        max_page = max(0, (total - 1) // self._continue_per_page)
+        new_page = max(0, min(max_page, self._continue_page + delta))
+        if new_page != self._continue_page:
+            self._continue_page = new_page
+            self._render_continue_page()
+
     def _refresh_continue_watching(self):
-        entries = progress_tracker.get_in_progress_anime()[:5]
+        in_progress = progress_tracker.get_in_progress_anime()
+        completed = progress_tracker.get_completed_anime()
+        seen_slugs = {e.get("slug") for e in in_progress}
+        entries = list(in_progress) + [c for c in completed if c.get("slug") not in seen_slugs]
+        entries.sort(key=lambda x: x.get("last_watched_at") or "", reverse=True)
+
         sig = tuple((e.get("slug"), e.get("last_watched"), e.get("total_episodes")) for e in entries)
         if sig == self._last_continue_sig:
             return
         self._last_continue_sig = sig
+        self._continue_entries = entries
+        max_page = max(0, (len(entries) - 1) // self._continue_per_page)
+        if self._continue_page > max_page:
+            self._continue_page = 0
+        self._render_continue_page()
 
+    def _render_continue_page(self):
         while self.continue_row.count():
             item = self.continue_row.takeAt(0)
             widget = item.widget()
             if widget:
                 widget.deleteLater()
 
+        entries = self._continue_entries
         self.continue_section.setVisible(bool(entries))
-        for entry in entries:
+        if not entries:
+            return
+
+        total = len(entries)
+        per_page = self._continue_per_page
+        start = self._continue_page * per_page
+        end = min(total, start + per_page)
+        visible_entries = entries[start:end]
+
+        self.continue_page_lbl.setText(f"({start + 1}-{end} / {total})")
+        self.continue_prev_btn.setEnabled(self._continue_page > 0)
+        self.continue_next_btn.setEnabled(end < total)
+
+        for entry in visible_entries:
             title = entry.get("title") or entry.get("slug") or "Anime"
+            display_title = title if len(title) <= 24 else title[:22] + "…"
             last = entry.get("last_watched", 0)
-            total = entry.get("total_episodes", 0)
-            detail = f"Bölüm {last}" + (f" / {total}" if total else "")
-            button = QPushButton(f"▶  {title}\n     {detail}")
+            total_eps = entry.get("total_episodes", 0)
+            detail = f"Bölüm {last}" + (f" / {total_eps}" if total_eps else "")
+            button = QPushButton(f"▶  {display_title}\n     {detail}")
+            button.setToolTip(title)
             button.setObjectName("ContinueButton")
             button.setCursor(QCursor(Qt.PointingHandCursor))
-            button.setMinimumHeight(56)
-            button.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+            button.setMinimumSize(0, 60)
+            button.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
             button.clicked.connect(lambda checked=False, name=title: self.search_requested.emit(name))
             self.continue_row.addWidget(button)
 

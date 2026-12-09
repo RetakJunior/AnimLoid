@@ -2,7 +2,7 @@ from setuptools import setup, find_packages
 
 setup(
     name="animloid",
-    version="2.7.5",
+    version="2.7.6",
     license="GPL-3.0-only",
     packages=find_packages(include=["weeb_cli", "weeb_cli.*"]),
     package_data={"weeb_cli": ["locales/*.json", "templates/*.html", "assets/*"]},

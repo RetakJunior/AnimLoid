@@ -2,7 +2,7 @@
 
 import webbrowser
 from PyQt5.QtWidgets import (
-    QApplication, QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
+    QApplication, QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QLabel, QPushButton,
     QScrollArea, QFrame, QProgressBar, QDialog, QTabWidget,
     QLineEdit, QPlainTextEdit, QMessageBox, QSizePolicy, QCheckBox, QFileDialog
 )
@@ -10,7 +10,7 @@ from PyQt5.QtCore import Qt, pyqtSignal, QTimer
 from PyQt5.QtGui import QCursor, QPixmap
 
 from weeb_cli.gui.workers import (
-    AnimecixLoginWorker, AnimecixSyncWorker, CloudBackupWorker, ImageLoaderWorker,
+    AnimecixLoginWorker, AnimecixSyncWorker, CloudBackupWorker, GitHubDeviceFlowWorker, ImageLoaderWorker,
     start_background_worker, start_image_worker,
 )
 from weeb_cli.services.animecix_account import animecix_account
@@ -257,9 +257,23 @@ class CloudBackupDialog(QDialog):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setWindowTitle("Ücretsiz Kalıcı Bulut Yedeği & Kurtarma")
-        self.setMinimumSize(520, 400)
+        self.setMinimumSize(560, 460)
         self._worker = None
+        self._device_worker = None
+        self._clip_remaining = 0
+        self._clip_timer = QTimer(self)
+        self._clip_timer.setInterval(1000)
+        self._clip_timer.timeout.connect(self._poll_clipboard_token)
         self._build_ui()
+
+    def closeEvent(self, event):
+        self._clip_timer.stop()
+        if self._device_worker is not None:
+            try:
+                self._device_worker.cancel()
+            except Exception:
+                pass
+        super().closeEvent(event)
 
     def _build_ui(self):
         layout = QVBoxLayout(self)
@@ -286,12 +300,18 @@ class CloudBackupDialog(QDialog):
         g_layout.setSpacing(10)
 
         g_help = QLabel(
-            "GitHub hesabınızdan ücretsiz bir Personal Access Token (yalnızca 'gist' yetkisi) oluşturup "
-            "aşağıya girin. Tüm verileriniz size özel GİZLİ (Secret) Gist'te sonsuza dek saklanır."
+            "Butona basın: tarayıcıda GitHub token sayfası 'gist' yetkisi hazır açılır. "
+            "Token'ı oluşturup kopyaladığınız anda AnimLoid otomatik bağlanır ve yedekler."
         )
         g_help.setObjectName("MutedLabel")
         g_help.setWordWrap(True)
         g_layout.addWidget(g_help)
+
+        self.github_oauth_btn = QPushButton("● GitHub ile Bağlan & Otomatik Yedekle")
+        self.github_oauth_btn.setProperty("class", "PrimaryButton")
+        self.github_oauth_btn.setCursor(QCursor(Qt.PointingHandCursor))
+        self.github_oauth_btn.clicked.connect(self._start_github_auto_connect)
+        g_layout.addWidget(self.github_oauth_btn)
 
         cfg = cloud_sync.get_github_config()
 
@@ -413,10 +433,76 @@ class CloudBackupDialog(QDialog):
         cloud_sync.save_github_config(self.token_edit.text(), self.gist_id_edit.text(), val)
 
     def _set_busy(self, busy: bool, msg: str = ""):
+        self.github_oauth_btn.setEnabled(not busy)
         self.gist_backup_btn.setEnabled(not busy)
         self.gist_restore_btn.setEnabled(not busy)
         self.al_restore_btn.setEnabled(not busy)
         self.status_lbl.setText(msg)
+
+    def _start_github_auto_connect(self):
+        # Use Device Flow if an OAuth Client ID is configured; otherwise open
+        # pre-filled GitHub token page and auto-capture copied token from clipboard.
+        if cloud_sync.db.get_config("cloud_github_client_id"):
+            self._set_busy(True, "GitHub bağlantı kodu alınıyor...")
+            self._device_worker = GitHubDeviceFlowWorker()
+            self._device_worker.code_ready.connect(self._on_device_code_ready, Qt.QueuedConnection)
+            self._device_worker.finished_with_result.connect(self._on_device_flow_done, Qt.QueuedConnection)
+            start_background_worker(self, self._device_worker)
+            return
+
+        webbrowser.open(cloud_sync.get_github_new_token_url())
+        self._clip_remaining = 90
+        self._clip_timer.start()
+        self.status_lbl.setText(
+            "GitHub token sayfası açıldı. 'Generate token' → Kopyala dediğinizde otomatik algılanıp yedeklenecek..."
+        )
+
+    def _poll_clipboard_token(self):
+        if self._clip_remaining <= 0:
+            self._clip_timer.stop()
+            return
+        self._clip_remaining -= 1
+        clipboard = QApplication.clipboard()
+        text = clipboard.text().strip() if clipboard is not None else ""
+        if text.startswith(("ghp_", "github_pat_", "gho_")) and len(text) >= 20:
+            self._clip_timer.stop()
+            self._connect_and_auto_sync_token(text)
+
+    def _connect_and_auto_sync_token(self, token: str):
+        self.token_edit.setText(token)
+        self.auto_sync_chk.setChecked(True)
+        self._set_busy(True, "GitHub token algılandı! Bulut yedeği kontrol ediliyor ve eşitleniyor...")
+        self._worker = CloudBackupWorker("gist_auto_connect", token)
+        self._worker.finished_with_result.connect(self._on_auto_connect_done, Qt.QueuedConnection)
+        start_background_worker(self, self._worker)
+
+    def _on_auto_connect_done(self, ok: bool, msg: str, gid: str):
+        if self.sender() is not self._worker:
+            return
+        self._worker = None
+        if gid:
+            self.gist_id_edit.setText(gid)
+        self._set_busy(False, msg)
+        if ok:
+            self.restored.emit()
+
+    def _on_device_code_ready(self, user_code: str, verify_url: str):
+        clipboard = QApplication.clipboard()
+        if clipboard is not None:
+            clipboard.setText(user_code)
+        webbrowser.open(verify_url)
+        self.status_lbl.setText(
+            f"Kod panoya kopyalandı: {user_code} — Tarayıcıda onayladığınızda otomatik bağlanacaktır..."
+        )
+
+    def _on_device_flow_done(self, ok: bool, msg: str, token: str):
+        if self.sender() is not self._device_worker:
+            return
+        self._device_worker = None
+        if ok and token:
+            self._connect_and_auto_sync_token(token)
+            return
+        self._set_busy(False, msg)
 
     def _run_gist_backup(self):
         tok = self.token_edit.text().strip()
@@ -567,13 +653,17 @@ class HistoryView(QWidget):
         self._expected_avatar_url = None
         self._auto_synced_once = False
         self._sync_silent = False
+        self._recent_entries = []
+        self._recent_page = 0
+        self._recent_per_page = 3
         self.init_ui()
 
     def showEvent(self, event):
         super().showEvent(event)
         if not self._auto_synced_once and animecix_account.is_logged_in():
             acc = animecix_account.get_account() or {}
-            if not acc.get("recent_watches") or not acc.get("stats"):
+            total_cix = int((acc.get("stats") or {}).get("total_anime") or 0)
+            if len(acc.get("recent_watches") or []) <= 20 and total_cix > 20:
                 self._auto_synced_once = True
                 self._sync_animecix(silent=True)
 
@@ -671,22 +761,7 @@ class HistoryView(QWidget):
         self.stats_row.addWidget(self.total_hours_card)
         main_layout.addLayout(self.stats_row)
 
-        # Recent Watches Section
-        self.recent_section = QWidget()
-        recent_sec_layout = QVBoxLayout(self.recent_section)
-        recent_sec_layout.setContentsMargins(0, 0, 0, 0)
-        recent_sec_layout.setSpacing(6)
-
-        recent_header = QLabel("Son İzlemeler")
-        recent_header.setObjectName("SectionTitle")
-        recent_sec_layout.addWidget(recent_header)
-
-        self.recent_row = QHBoxLayout()
-        self.recent_row.setSpacing(8)
-        recent_sec_layout.addLayout(self.recent_row)
-        main_layout.addWidget(self.recent_section)
-
-        # History Scroll Area
+        # History Scroll Area (holds both Son İzlemeler and full History cards without squishing)
         self.scroll_area = QScrollArea()
         self.scroll_area.setWidgetResizable(True)
         self.scroll_area.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
@@ -695,8 +770,48 @@ class HistoryView(QWidget):
         self.cards_container.setStyleSheet("background-color: transparent;")
         self.cards_layout = QVBoxLayout(self.cards_container)
         self.cards_layout.setContentsMargins(0, 4, 0, 8)
-        self.cards_layout.setSpacing(10)
+        self.cards_layout.setSpacing(12)
         self.cards_layout.setAlignment(Qt.AlignTop)
+
+        # Recent Watches Section (inside scroll area so cards keep full height)
+        self.recent_section = QWidget()
+        recent_sec_layout = QVBoxLayout(self.recent_section)
+        recent_sec_layout.setContentsMargins(0, 0, 0, 4)
+        recent_sec_layout.setSpacing(8)
+
+        recent_header_row = QHBoxLayout()
+        recent_header = QLabel("Son İzlemeler")
+        recent_header.setObjectName("SectionTitle")
+        recent_header_row.addWidget(recent_header)
+        self.recent_page_lbl = QLabel("")
+        self.recent_page_lbl.setObjectName("MutedLabel")
+        recent_header_row.addWidget(self.recent_page_lbl)
+        recent_header_row.addStretch()
+
+        self.recent_prev_btn = QPushButton("‹")
+        self.recent_prev_btn.setProperty("class", "SecondaryButton")
+        self.recent_prev_btn.setFixedSize(32, 28)
+        self.recent_prev_btn.setCursor(QCursor(Qt.PointingHandCursor))
+        self.recent_prev_btn.clicked.connect(lambda: self._step_recent_page(-1))
+        recent_header_row.addWidget(self.recent_prev_btn)
+
+        self.recent_next_btn = QPushButton("›")
+        self.recent_next_btn.setProperty("class", "SecondaryButton")
+        self.recent_next_btn.setFixedSize(32, 28)
+        self.recent_next_btn.setCursor(QCursor(Qt.PointingHandCursor))
+        self.recent_next_btn.clicked.connect(lambda: self._step_recent_page(1))
+        recent_header_row.addWidget(self.recent_next_btn)
+
+        recent_sec_layout.addLayout(recent_header_row)
+
+        self.recent_row = QHBoxLayout()
+        self.recent_row.setSpacing(10)
+        recent_sec_layout.addLayout(self.recent_row)
+        self.cards_layout.addWidget(self.recent_section)
+
+        self.history_cards_layout = QVBoxLayout()
+        self.history_cards_layout.setSpacing(10)
+        self.cards_layout.addLayout(self.history_cards_layout)
 
         self.scroll_area.setWidget(self.cards_container)
         main_layout.addWidget(self.scroll_area, stretch=1)
@@ -818,28 +933,61 @@ class HistoryView(QWidget):
             self.refresh_history(force=True)
             self.account_changed.emit()
 
+    def _step_recent_page(self, delta: int):
+        total = len(self._recent_entries)
+        if total == 0:
+            return
+        max_page = max(0, (total - 1) // self._recent_per_page)
+        new_page = max(0, min(max_page, self._recent_page + delta))
+        if new_page != self._recent_page:
+            self._recent_page = new_page
+            self._render_recent_page()
+
     def _refresh_recent_watches(self, recent_entries):
+        self._recent_entries = list(recent_entries or [])
+        max_page = max(0, (len(self._recent_entries) - 1) // self._recent_per_page)
+        if self._recent_page > max_page:
+            self._recent_page = 0
+        self._render_recent_page()
+
+    def _render_recent_page(self):
         while self.recent_row.count():
             item = self.recent_row.takeAt(0)
             if item.widget():
                 item.widget().deleteLater()
 
-        self.recent_section.setVisible(bool(recent_entries))
-        for entry in recent_entries[:4]:
+        entries = self._recent_entries
+        self.recent_section.setVisible(bool(entries))
+        if not entries:
+            return
+
+        total = len(entries)
+        per_page = self._recent_per_page
+        start = self._recent_page * per_page
+        end = min(total, start + per_page)
+        self.recent_page_lbl.setText(f"({start + 1}-{end} / {total})")
+        self.recent_prev_btn.setEnabled(self._recent_page > 0)
+        self.recent_next_btn.setEnabled(end < total)
+
+        for entry in entries[start:end]:
             card = QFrame()
             card.setObjectName("RecentWatchCard")
-            card.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+            card.setMinimumSize(0, 96)
+            card.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
             c_layout = QVBoxLayout(card)
             c_layout.setContentsMargins(10, 8, 10, 8)
             c_layout.setSpacing(4)
 
             title = entry.get("title") or "Anime"
+            display_title = title if len(title) <= 26 else title[:24] + "…"
             ep_num = entry.get("episode_number") or 1
             src = entry.get("source_label") or "Yerel"
 
-            t_lbl = QLabel(title)
+            t_lbl = QLabel(display_title)
+            t_lbl.setToolTip(title)
             t_lbl.setObjectName("AnimeCardTitle")
             t_lbl.setWordWrap(False)
+            t_lbl.setMinimumWidth(0)
             c_layout.addWidget(t_lbl)
 
             meta_lbl = QLabel(f"Bölüm {ep_num} · {src}")
@@ -860,7 +1008,7 @@ class HistoryView(QWidget):
         all_progress = progress_tracker.get_in_progress_anime()
         completed = progress_tracker.get_completed_anime()
         all_list = all_progress + completed
-        recent_entries = animecix_account.get_recent_watches(limit=5)
+        recent_entries = animecix_account.get_recent_watches(limit=0)
         cix_stats = animecix_account.get_account_stats()
 
         render_sig = (
@@ -886,8 +1034,8 @@ class HistoryView(QWidget):
         self.cards_container.setUpdatesEnabled(False)
         try:
             # Clear Cards
-            while self.cards_layout.count():
-                item = self.cards_layout.takeAt(0)
+            while self.history_cards_layout.count():
+                item = self.history_cards_layout.takeAt(0)
                 if item.widget():
                     item.widget().deleteLater()
 
@@ -897,13 +1045,13 @@ class HistoryView(QWidget):
                 )
                 empty_lbl.setAlignment(Qt.AlignCenter)
                 empty_lbl.setObjectName("EmptyNotice")
-                self.cards_layout.addWidget(empty_lbl)
+                self.history_cards_layout.addWidget(empty_lbl)
                 return
 
             for anime_info in all_list:
                 card = HistoryCard(anime_info)
                 card.detail_clicked.connect(self._on_detail_clicked)
-                self.cards_layout.addWidget(card)
+                self.history_cards_layout.addWidget(card)
         finally:
             self.cards_container.setUpdatesEnabled(True)
 

@@ -22,6 +22,7 @@ python3 -m PyInstaller \
   --collect-all PyQt5 \
   --collect-all curl_cffi \
   --collect-all browser_cookie3 \
+  --collect-all certifi \
   "$project_root/gui_main.py"
 
 cp -a "$work_dir/dist/AnimLoid" "$app_dir/usr/lib/AnimLoid"
