@@ -24,7 +24,8 @@ DEFAULT_CONFIG = {
     "download_max_retries": 3,
     "download_retry_delay": 10,
     "discord_rpc_enabled": False,
-    "shortcuts_enabled": True
+    "shortcuts_enabled": True,
+    "theme": "orange_black",
 }
 
 class Config:

@@ -33,6 +33,7 @@ dependencies = [
     "pyfiglet",
     "py7zr",
     "pypresence",
+    "browser-cookie3",
     "PyQt5>=5.15.0",
     "winotify; sys_platform == 'win32'"
 ]
@@ -45,7 +46,7 @@ include = ["weeb_cli*"]
 py-modules = ["weeb_app_entry", "gui_main"]
 
 [tool.setuptools.package-data]
-weeb_cli = ["locales/*.json", "templates/*.html"]
+weeb_cli = ["locales/*.json", "templates/*.html", "assets/*"]
 
 [project.urls]
 Homepage = "https://github.com/RetakJunior/AnimLoid"

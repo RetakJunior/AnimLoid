@@ -26,8 +26,9 @@ VIDEO_PLAYERS = ["tau-video.xyz", "sibnet"]
 _SEARCH_METADATA = {}
 _EPISODE_CACHE = {}
 _EPISODE_CACHE_LOCK = threading.Lock()
-_EPISODE_CACHE_SECONDS = 5 * 60
-_EPISODE_CACHE_LIMIT = 128
+_EPISODE_CACHE_SECONDS = 15 * 60
+_EPISODE_CACHE_LIMIT = 256
+_HTTP_LOCAL = threading.local()
 
 HEADERS = {
     "Accept": "application/json",
@@ -35,30 +36,50 @@ HEADERS = {
 }
 
 
-def _http_get(url: str, timeout: int = 15) -> bytes:
+def _get_curl_session():
+    session = getattr(_HTTP_LOCAL, "curl_session", None)
+    if session is None:
+        from curl_cffi import requests as curl_requests
+        session = curl_requests.Session(impersonate="chrome120")
+        _HTTP_LOCAL.curl_session = session
+    return session
+
+
+def _http_get(url: str, timeout: int = 7) -> bytes:
     sp = urlsplit(url)
     safe_path = quote(sp.path, safe="/:%@")
     safe_url = urlunsplit((sp.scheme, sp.netloc, safe_path, sp.query, sp.fragment))
-    
+
     try:
-        from curl_cffi import requests as curl_requests
-        resp = curl_requests.get(safe_url, headers={"Accept": "application/json"}, impersonate="chrome120", timeout=timeout)
+        resp = _get_curl_session().get(safe_url, headers={"Accept": "application/json"}, timeout=timeout)
         if resp.status_code == 200:
             return resp.content
-    except Exception:
+        return b""
+    except ImportError:
         pass
+    except Exception:
+        return b""
 
     req = urllib.request.Request(safe_url, headers=HEADERS)
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         return resp.read()
 
 
-def _get_json(url: str, timeout: int = 15):
+def _get_json(url: str, timeout: int = 7):
     try:
         data = _http_get(url, timeout)
-        return json.loads(data)
+        return json.loads(data) if data else None
     except Exception:
         return None
+
+
+def _get_related_videos(title_id: int, season: int = 1):
+    """Fetch related-videos from animecix.tv first (~300ms), falling back to mangacix.net."""
+    query = f"secure/related-videos?episode=1&season={season}&titleId={title_id}&videoId=637113"
+    data = _get_json(f"{BASE_URL}{query}", timeout=6)
+    if data and "videos" in data:
+        return data
+    return _get_json(f"{ALT_URL}{query}", timeout=5)
 
 
 @register_provider("animecix", lang="tr", region="TR")
@@ -101,13 +122,20 @@ class AnimeCixProvider(BaseProvider):
         try:
             safe_id = int(anime_id)
         except (ValueError, TypeError):
-            return None
+            # Fallback if a slug/title was passed instead of numeric ID
+            try:
+                matches = self.search(str(anime_id).replace("-", " "))
+                if matches:
+                    safe_id = int(matches[0].id)
+                else:
+                    return None
+            except Exception:
+                return None
         title_data = _SEARCH_METADATA.get(str(safe_id))
         cached_episodes = self._cached_episodes(safe_id)
         data = None
         if cached_episodes is None or not title_data:
-            url = f"{ALT_URL}secure/related-videos?episode=1&season=1&titleId={safe_id}&videoId=637113"
-            data = _get_json(url)
+            data = _get_related_videos(safe_id, season=1)
         if data and "videos" in data:
             videos = data.get("videos") or []
             if videos and not title_data:
@@ -144,8 +172,7 @@ class AnimeCixProvider(BaseProvider):
         if cached is not None:
             return cached
         
-        first_url = f"{ALT_URL}secure/related-videos?episode=1&season=1&titleId={safe_id}&videoId=637113"
-        return self._get_episodes_from_data(safe_id, _get_json(first_url))
+        return self._get_episodes_from_data(safe_id, _get_related_videos(safe_id, season=1))
 
     @staticmethod
     def _cached_episodes(title_id: int) -> Optional[List[Episode]]:
@@ -170,10 +197,9 @@ class AnimeCixProvider(BaseProvider):
         other_seasons = seasons[1:]
         if other_seasons:
             def fetch_season(sidx):
-                url = f"{ALT_URL}secure/related-videos?episode=1&season={sidx+1}&titleId={title_id}&videoId=637113"
-                return sidx, _get_json(url)
+                return sidx, _get_related_videos(title_id, season=sidx + 1)
 
-            with ThreadPoolExecutor(max_workers=min(4, len(other_seasons))) as pool:
+            with ThreadPoolExecutor(max_workers=min(10, len(other_seasons))) as pool:
                 for sidx, data in pool.map(fetch_season, other_seasons):
                     payloads[sidx] = data
 
@@ -224,9 +250,9 @@ class AnimeCixProvider(BaseProvider):
             full_url = f"{BASE_URL}{quote(embed_path, safe='/:?=&')}"
         
         try:
-            from curl_cffi import requests as curl_requests
-            # Use curl_cffi to follow Cloudflare-protected redirects
-            resp = curl_requests.get(full_url, impersonate="chrome120", timeout=15, allow_redirects=True)
+            session = _get_curl_session()
+            # Use pooled curl_cffi session to follow Cloudflare-protected redirects
+            resp = session.get(full_url, timeout=12, allow_redirects=True)
             final_url = resp.url
             
             p = urlparse(final_url)
@@ -248,7 +274,7 @@ class AnimeCixProvider(BaseProvider):
                 return []
             
             api_url = f"https://{VIDEO_PLAYERS[0]}/api/video/{embed_id}?vid={vid}"
-            api_resp = curl_requests.get(api_url, impersonate="chrome120", timeout=15, headers={"Referer": final_url})
+            api_resp = session.get(api_url, timeout=12, headers={"Referer": final_url})
             
             if api_resp.status_code != 200:
                 return []
@@ -279,8 +305,7 @@ class AnimeCixProvider(BaseProvider):
         except (ValueError, TypeError):
             return [0]
         
-        url = f"{ALT_URL}secure/related-videos?episode=1&season=1&titleId={safe_id}&videoId=637113"
-        return self._get_seasons_from_data(_get_json(url))
+        return self._get_seasons_from_data(_get_related_videos(safe_id, season=1))
 
     @staticmethod
     def _get_seasons_from_data(data) -> List[int]:

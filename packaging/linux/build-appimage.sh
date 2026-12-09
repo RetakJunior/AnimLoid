@@ -20,6 +20,8 @@ python3 -m PyInstaller \
   --specpath "$work_dir" \
   --collect-all weeb_cli \
   --collect-all PyQt5 \
+  --collect-all curl_cffi \
+  --collect-all browser_cookie3 \
   "$project_root/gui_main.py"
 
 cp -a "$work_dir/dist/AnimLoid" "$app_dir/usr/lib/AnimLoid"

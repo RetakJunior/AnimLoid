@@ -8,7 +8,7 @@ from PyQt5.QtWidgets import (
 )
 
 from weeb_cli.gui.views.search_view import AnimeCard
-from weeb_cli.gui.workers import RecommendationsWorker, start_background_worker
+from weeb_cli.gui.workers import RecommendationsWorker, start_background_worker, is_worker_running
 from weeb_cli.services.progress import progress_tracker
 from weeb_cli.services.recommendations import SORT_OPTIONS
 
@@ -30,6 +30,7 @@ class HomeView(QWidget):
         self._queued_refresh = None
         self._results = []
         self._columns = 0
+        self._last_continue_sig = None
         self._build_ui()
         QTimer.singleShot(0, self.refresh_recommendations)
 
@@ -129,7 +130,9 @@ class HomeView(QWidget):
         self._refresh_continue_watching()
 
     def refresh_recommendations(self, force_refresh=True):
-        if self.recommendations_worker and self.recommendations_worker.isRunning():
+        if not force_refresh and self._results:
+            return
+        if is_worker_running(self.recommendations_worker):
             self._queued_refresh = (self.sort_combo.currentData(), force_refresh)
             return
         sort = self.sort_combo.currentData()
@@ -142,6 +145,7 @@ class HomeView(QWidget):
     def _on_recommendations_ready(self, items):
         if self.sender() is not self.recommendations_worker:
             return
+        self.recommendations_worker = None
         self.refresh_button.setEnabled(True)
         self._results = items or []
         offline = bool(self._results) and all(item.get("source") == "offline" for item in self._results)
@@ -163,13 +167,18 @@ class HomeView(QWidget):
         self.refresh_recommendations(force_refresh=True)
 
     def _refresh_continue_watching(self):
+        entries = progress_tracker.get_in_progress_anime()[:5]
+        sig = tuple((e.get("slug"), e.get("last_watched"), e.get("total_episodes")) for e in entries)
+        if sig == self._last_continue_sig:
+            return
+        self._last_continue_sig = sig
+
         while self.continue_row.count():
             item = self.continue_row.takeAt(0)
             widget = item.widget()
             if widget:
                 widget.deleteLater()
 
-        entries = progress_tracker.get_in_progress_anime()[:5]
         self.continue_section.setVisible(bool(entries))
         for entry in entries:
             title = entry.get("title") or entry.get("slug") or "Anime"

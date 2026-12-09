@@ -1,6 +1,8 @@
+import atexit
 import sqlite3
 import json
 import os
+import threading
 from pathlib import Path
 from datetime import datetime
 from contextlib import contextmanager
@@ -11,18 +13,59 @@ class Database:
     def __init__(self):
         self.db_path = DB_PATH
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._local = threading.local()
+        self._connections = set()
+        self._conn_lock = threading.Lock()
         self._init_db()
         self._migrate_from_json()
-    
+        atexit.register(self.close_all_connections)
+
+    def _get_thread_conn(self):
+        conn = getattr(self._local, "conn", None)
+        if conn is None or getattr(self._local, "db_path", None) != self.db_path:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+            conn = sqlite3.connect(self.db_path, timeout=15)
+            conn.row_factory = sqlite3.Row
+            conn.execute('PRAGMA journal_mode=WAL')
+            conn.execute('PRAGMA synchronous=NORMAL')
+            conn.execute('PRAGMA temp_store=MEMORY')
+            conn.execute('PRAGMA cache_size=-8000')
+            self._local.conn = conn
+            self._local.db_path = self.db_path
+            with self._conn_lock:
+                self._connections.add(conn)
+        return conn
+
+    def close_all_connections(self):
+        with self._conn_lock:
+            for conn in list(self._connections):
+                try:
+                    conn.execute('PRAGMA wal_checkpoint(TRUNCATE)')
+                except Exception:
+                    pass
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+            self._connections.clear()
+        self._local.conn = None
+
     @contextmanager
     def _conn(self):
-        conn = sqlite3.connect(self.db_path, timeout=10)
-        conn.row_factory = sqlite3.Row
+        conn = self._get_thread_conn()
         try:
             yield conn
             conn.commit()
-        finally:
-            conn.close()
+        except Exception:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            raise
     
     def _init_db(self):
         with self._conn() as conn:
@@ -333,9 +376,11 @@ class Database:
     def backup_database(self, backup_path):
         import shutil
         try:
+            with self._conn() as conn:
+                conn.execute('PRAGMA wal_checkpoint(TRUNCATE)')
             shutil.copy2(self.db_path, backup_path)
             return True
-        except Exception as e:
+        except Exception:
             return False
     
     def restore_database(self, backup_path):
@@ -346,6 +391,7 @@ class Database:
             
             backup_temp = self.db_path.with_suffix('.db.restore_backup')
             shutil.copy2(self.db_path, backup_temp)
+            self.close_all_connections()
             
             try:
                 shutil.copy2(backup_path, self.db_path)

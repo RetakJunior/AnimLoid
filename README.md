@@ -5,7 +5,7 @@
 </p>
 
 <p align="center">
-  <strong>Anime severler için güçlü, platformlar arası komut satırı aracı</strong>
+  <strong>Anime severler için modern masaüstü arayüzlü (GUI) ve platformlar arası komut satırı (CLI) aracı</strong>
 </p>
 
 <p align="center">
@@ -18,6 +18,7 @@
 <p align="center">
   <a href="#kurulum">Kurulum</a> •
   <a href="#özellikler">Özellikler</a> •
+  <a href="#masaüstü-arayüzü-gui">Masaüstü (GUI)</a> •
   <a href="#kullanım">Kullanım</a> •
   <a href="#kaynaklar">Kaynaklar</a> •
   <a href="README-EN.md">English</a>
@@ -26,6 +27,14 @@
 ---
 
 ## Özellikler
+
+### Masaüstü Arayüzü (GUI)
+
+- **5 Farklı Tema Seçeneği** (Varsayılan: **Turuncu - Siyah**): Ayarlar üzerinden anlık geçiş yapılabilen *Turuncu - Siyah*, *Sarı - Siyah*, *Açık Ton*, *Koyu Ton* ve *Mavi - Siyah* temaları
+- **AnimeciX Hesap Aktarımı & Google OAuth:** Tarayıcınızdaki (Firefox, Brave, Chrome vb.) açık oturumu otomatik algılama, Google OAuth ile giriş veya E-posta/Şifre & Cookie/Token aktarımı (oturum kalıcı olarak hatırlanır)
+- **Profil, Son İzlemeler & Listelerim:** AnimeciX profil istatistikleri, son izlenen bölümler ve AnimeciX'te oluşturduğunuz özel listeler (**Listelerim** sekmesi)
+- **Ücretsiz ve Kalıcı Bulut Yedekleme:** PC sıfırlansa bile izleme geçmişinizi, listelerinizi ve ayarlarınızı koruyan *GitHub Gizli Gist*, *AniList Bulut* ve *Taşınabilir JSON* yedekleme/kurtarma
+- **Yüksek Hız & Performans:** Thread-local SQLite WAL bağlantısı, disk afiş önbelleği, 15 dakikalık bölüm önbelleği ve uzun seriler (1000+ bölüm) için parçalı liste çizimi
 
 ### Çoklu Kaynak Desteği
 
@@ -67,6 +76,22 @@
 
 ## Kurulum
 
+### Kolay Kurulum (Linux — PyQt5 / Paket Kurmadan)
+
+Depoyu klonladıktan sonra tek komutla kurabilirsiniz (`install.sh`, varsa bağımsız çalıştırılabilir dosyayı kurar veya izole sanal ortam oluşturarak masaüstü kısayolu ekler):
+
+```bash
+git clone https://github.com/RetakJunior/AnimLoid.git
+cd AnimLoid
+./install.sh
+```
+
+Tek-dosya bağımsız Linux çalıştırılabilir paketi (`dist/AnimLoid`) derlemek için:
+
+```bash
+./packaging/linux/build-standalone.sh
+```
+
 ### PyPI (Evrensel)
 
 ```bash
@@ -89,11 +114,19 @@ pip install -e .
 
 ## Kullanım
 
+### Masaüstü Arayüzü (GUI)
+
 ```bash
 animloid
+# veya kaynak koddan:
+python3 gui_main.py
 ```
 
-### Klavye Kontrolleri
+### Komut Satırı (CLI) & Klavye Kontrolleri
+
+```bash
+python3 weeb_app_entry.py
+```
 
 | Tuş      | İşlev                     |
 | -------- | ------------------------- |
@@ -124,13 +157,14 @@ animloid
 
 ## Ayarlar
 
-Yapılandırma: `~/.animloid/animloid.db` (SQLite)
+Yapılandırma: `~/.weeb-cli/weeb.db` (SQLite)
 
 | Ayar                       | Açıklama          | Varsayılan             |
 | -------------------------- | ----------------- | ---------------------- |
+| `theme`                    | Uygulama teması   | `orange_black`         |
 | `aria2_enabled`            | Aria2 kullanımı   | `true`                 |
 | `max_concurrent_downloads` | Eşzamanlı indirme | `3`                    |
-| `download_dir`             | İndirme klasörü   | `./animloid-downloads` |
+| `download_dir`             | İndirme klasörü   | `./weeb-downloads`     |
 | `discord_rpc_enabled`      | Discord RPC       | `false`                |
 | `debug_mode`               | Debug loglama     | `false`                |
 

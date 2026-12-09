@@ -1,14 +1,20 @@
 """Asynchronous workers and background threads for AnimLoid GUI."""
 
+import hashlib
+import os
+import re
 import threading
 import time
 from collections import OrderedDict
-from urllib.parse import urlsplit, urlunsplit
+from pathlib import Path
+from urllib.parse import quote, urlsplit, urlunsplit
 from PyQt5.QtCore import QRunnable, QThreadPool
 from PyQt5.QtCore import QThread, pyqtSignal, QObject, QSize, Qt
 from PyQt5.QtGui import QImage
 
-from weeb_cli.services.details import serialize_details
+from weeb_cli.services.animecix_account import animecix_account
+from weeb_cli.services.cloud_sync import cloud_sync
+from weeb_cli.services.details import get_details as fetch_cached_details
 from weeb_cli.services.scraper import Scraper
 from weeb_cli.services.recommendations import get_recommendations
 from weeb_cli.services.player import player
@@ -21,8 +27,11 @@ from weeb_cli.services.downloader import queue_manager
 _IMAGE_CACHE = OrderedDict()
 _IMAGE_CACHE_LOCK = threading.Lock()
 _IMAGE_CACHE_LIMIT = 256
+_IMAGE_DISK_CACHE_DIR = Path.home() / ".weeb-cli" / "cache" / "images"
+_IMAGE_DISK_TTL_SECONDS = 7 * 24 * 60 * 60
 _IMAGE_POOL = QThreadPool()
-_IMAGE_POOL.setMaxThreadCount(5)
+_IMAGE_POOL.setMaxThreadCount(8)
+_IMAGE_HTTP_LOCAL = threading.local()
 _ACTIVE_IMAGE_WORKERS = set()
 _LIVE_WORKERS = set()
 
@@ -51,6 +60,16 @@ def start_image_worker(worker):
     return worker
 
 
+def is_worker_running(worker) -> bool:
+    """Safely check whether a QThread worker is still running."""
+    if worker is None:
+        return False
+    try:
+        return bool(worker.isRunning())
+    except RuntimeError:
+        return False
+
+
 def start_background_worker(owner, worker):
     """Start a QThread without letting a view destroy it while it is running.
 
@@ -75,7 +94,10 @@ def start_background_worker(owner, worker):
     def clean_up():
         active_workers.discard(worker)
         _LIVE_WORKERS.discard(worker)
-        worker.deleteLater()
+        try:
+            worker.deleteLater()
+        except RuntimeError:
+            pass
 
     # QThread subclasses emit from run().  Force this housekeeping callback
     # onto the GUI queue as well; relying on AutoConnection differs between
@@ -119,6 +141,17 @@ class ImageLoaderWorker(QRunnable):
                 self.signals.image_loaded.emit(self.url, cached_image)
                 return
 
+            disk_path = self._disk_cache_path(url, width, height)
+            disk_image = self._load_from_disk(disk_path)
+            if disk_image is not None:
+                with _IMAGE_CACHE_LOCK:
+                    _IMAGE_CACHE[cache_key] = disk_image
+                    _IMAGE_CACHE.move_to_end(cache_key)
+                    while len(_IMAGE_CACHE) > _IMAGE_CACHE_LIMIT:
+                        _IMAGE_CACHE.popitem(last=False)
+                self.signals.image_loaded.emit(self.url, disk_image)
+                return
+
             response = self._download(url)
             if response is None or response.status_code != 200 or len(response.content) > 15 * 1024 * 1024:
                 self.signals.image_failed.emit(self.url)
@@ -133,6 +166,7 @@ class ImageLoaderWorker(QRunnable):
                 left = max(0, (image.width() - width) // 2)
                 top = max(0, (image.height() - height) // 2)
                 image = image.copy(left, top, width, height)
+            self._save_to_disk(disk_path, image)
             with _IMAGE_CACHE_LOCK:
                 _IMAGE_CACHE[cache_key] = image
                 _IMAGE_CACHE.move_to_end(cache_key)
@@ -143,40 +177,82 @@ class ImageLoaderWorker(QRunnable):
             self.signals.image_failed.emit(self.url)
 
     @staticmethod
+    def _disk_cache_path(url: str, width: int, height: int) -> Path:
+        digest = hashlib.sha256(f"{url}|{width}x{height}".encode("utf-8")).hexdigest()
+        return _IMAGE_DISK_CACHE_DIR / f"{digest}.jpg"
+
+    @staticmethod
+    def _load_from_disk(path: Path):
+        try:
+            if not path.exists():
+                return None
+            if (time.time() - path.stat().st_mtime) > _IMAGE_DISK_TTL_SECONDS:
+                path.unlink(missing_ok=True)
+                return None
+            img = QImage(str(path))
+            return img if not img.isNull() else None
+        except Exception:
+            return None
+
+    @staticmethod
+    def _save_to_disk(path: Path, image: QImage) -> None:
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            image.save(str(path), "JPG", 85)
+        except Exception:
+            pass
+
+    @staticmethod
     def _normalise_url(url):
         url = (url or "").strip()
         if url.startswith("//"):
-            return "https:" + url
+            url = "https:" + url
+        elif url and not url.startswith(("http://", "https://")):
+            url = "https://animecix.tv/" + url.lstrip("/")
         parts = urlsplit(url)
         if parts.scheme not in ("http", "https") or not parts.netloc:
             return ""
-        return urlunsplit((parts.scheme, parts.netloc, parts.path, parts.query, ""))
+        path = parts.path
+        if "image.tmdb.org" in parts.netloc and "/t/p/original/" in path:
+            path = path.replace("/t/p/original/", "/t/p/w342/", 1)
+        safe_path = quote(path, safe="/:%@")
+        return urlunsplit((parts.scheme, parts.netloc, safe_path, parts.query, ""))
 
     @staticmethod
-    def _download(url):
+    def _get_image_session():
+        sess = getattr(_IMAGE_HTTP_LOCAL, "session", None)
+        if sess is None:
+            try:
+                from curl_cffi import requests as image_requests
+                sess = (image_requests.Session(impersonate="chrome120"), True)
+            except ImportError:
+                import requests as image_requests
+                sess = (image_requests.Session(), False)
+            _IMAGE_HTTP_LOCAL.session = sess
+        return sess
+
+    @classmethod
+    def _download(cls, url):
         parts = urlsplit(url)
         headers = {
-            "Accept": "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8",
+            # Request JPEG/PNG instead of WebP/AVIF so Qt5 decodes natively
+            # even when qt5-imageformats (WebP plugin) is not present.
+            "Accept": "image/jpeg,image/png,image/*;q=0.8",
             "Referer": f"{parts.scheme}://{parts.netloc}/",
             "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/120.0 Safari/537.36",
         }
-        try:
-            from curl_cffi import requests as image_requests
-            request_options = {"impersonate": "chrome120"}
-        except ImportError:
-            import requests as image_requests
-            request_options = {}
+        sess, _is_curl = cls._get_image_session()
 
         for attempt in range(2):
             try:
-                response = image_requests.get(url, headers=headers, timeout=10, **request_options)
+                response = sess.get(url, headers=headers, timeout=10)
                 if response.status_code == 200 or response.status_code < 500:
                     return response
             except Exception:
                 if attempt == 1:
                     return None
             if attempt == 0:
-                time.sleep(0.25)
+                time.sleep(0.2)
         return None
 
 
@@ -245,20 +321,21 @@ class DetailsWorker(QThread):
     details_ready = pyqtSignal(dict)
     error_occurred = pyqtSignal(str)
 
-    def __init__(self, slug: str, source_name: str = None):
+    def __init__(self, slug: str, source_name: str = None, force_refresh: bool = False):
         super().__init__()
         self.slug = slug
         self.source_name = source_name
+        self.force_refresh = force_refresh
 
     def run(self):
         try:
-            client = Scraper(self.source_name)
-            details = serialize_details(client.get_details(self.slug))
+            details = fetch_cached_details(self.slug, self.source_name, force_refresh=self.force_refresh)
             if details:
+                details = dict(details)
                 details["provider"] = self.source_name or ""
                 self.details_ready.emit(details)
             else:
-                self.error_occurred.emit(client.last_error or "Anime detayları alınamadı. Bağlantıyı kontrol edip yeniden deneyin.")
+                self.error_occurred.emit("Anime detayları alınamadı. Bağlantıyı kontrol edip yeniden deneyin.")
         except Exception as e:
             self.error_occurred.emit(str(e))
 
@@ -350,3 +427,64 @@ class InstallDependencyWorker(QThread):
             self.install_finished.emit(self.dep_name, bool(res))
         except Exception:
             self.install_finished.emit(self.dep_name, False)
+
+
+class AnimecixLoginWorker(QThread):
+    finished_with_result = pyqtSignal(bool, str, object)
+
+    def __init__(self, mode: str, email: str = "", password: str = "", raw_token: str = "", fallback_username: str = ""):
+        super().__init__()
+        self.mode = mode
+        self.email = email
+        self.password = password
+        self.raw_token = raw_token
+        self.fallback_username = fallback_username
+
+    def run(self):
+        try:
+            if self.mode == "auto":
+                ok, msg, acc = animecix_account.auto_import_from_browser()
+            elif self.mode == "credentials":
+                ok, msg, acc = animecix_account.login_with_credentials(self.email, self.password)
+            else:
+                ok, msg, acc = animecix_account.import_with_token_or_cookie(self.raw_token, self.fallback_username)
+            self.finished_with_result.emit(ok, msg, acc)
+        except Exception as exc:
+            self.finished_with_result.emit(False, str(exc), None)
+
+
+class AnimecixSyncWorker(QThread):
+    finished_with_result = pyqtSignal(bool, str, object)
+
+    def run(self):
+        try:
+            ok, msg, acc = animecix_account.sync_account()
+            self.finished_with_result.emit(ok, msg, acc)
+        except Exception as exc:
+            self.finished_with_result.emit(False, str(exc), None)
+
+
+class CloudBackupWorker(QThread):
+    finished_with_result = pyqtSignal(bool, str, str)
+
+    def __init__(self, action: str, token: str = "", gist_id: str = ""):
+        super().__init__()
+        self.action = action
+        self.token = token
+        self.gist_id = gist_id
+
+    def run(self):
+        try:
+            if self.action == "gist_backup":
+                ok, msg, gid = cloud_sync.backup_to_github_gist(self.token, self.gist_id)
+                self.finished_with_result.emit(ok, msg, gid)
+            elif self.action == "gist_restore":
+                ok, msg = cloud_sync.restore_from_github_gist(self.token, self.gist_id)
+                self.finished_with_result.emit(ok, msg, self.gist_id)
+            elif self.action == "anilist_restore":
+                ok, msg = cloud_sync.restore_from_anilist()
+                self.finished_with_result.emit(ok, msg, "")
+            else:
+                self.finished_with_result.emit(False, "Bilinmeyen işlem.", "")
+        except Exception as exc:
+            self.finished_with_result.emit(False, str(exc), "")

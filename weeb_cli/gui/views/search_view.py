@@ -33,14 +33,14 @@ class AnimeCard(QFrame):
         self.poster_label = QLabel()
         self.poster_label.setFixedSize(162, 222)
         self.poster_label.setAlignment(Qt.AlignCenter)
-        self.poster_label.setStyleSheet("background-color: #17191d; border-radius: 6px; color: #737780;")
+        self.poster_label.setObjectName("PosterPlaceholder")
         self.poster_label.setText("Yükleniyor...")
         layout.addWidget(self.poster_label)
 
         # Title Label
         title = anime_data.get("title") or anime_data.get("name") or "Anime"
         self.title_label = QLabel(title)
-        self.title_label.setStyleSheet("color: #F8FAFC; font-weight: 600; font-size: 13px;")
+        self.title_label.setObjectName("AnimeCardTitle")
         self.title_label.setWordWrap(True)
         self.title_label.setMaximumHeight(34)
         self.title_label.setAlignment(Qt.AlignTop | Qt.AlignLeft)
@@ -54,15 +54,14 @@ class AnimeCard(QFrame):
         year = anime_data.get("year")
         if year:
             year_badge = QLabel(str(year))
-            year_badge.setStyleSheet("background-color: #202226; color: #a1a1aa; border-radius: 4px; padding: 1px 5px; font-size: 10px;")
+            year_badge.setProperty("class", "Badge")
             meta_layout.addWidget(year_badge)
 
         playable = anime_data.get("playable")
         anime_type = anime_data.get("type") or "Series"
         badge_text = "Yayın yok" if playable is False else str(anime_type).capitalize()
         type_badge = QLabel(badge_text)
-        badge_color = "#3f3f46; color: #a1a1aa" if playable is False else "#172554; color: #93c5fd"
-        type_badge.setStyleSheet(f"background-color: {badge_color}; border-radius: 4px; padding: 1px 5px; font-size: 10px; font-weight: bold;")
+        type_badge.setProperty("class", "Badge" if playable is False else "BadgeAccent")
         meta_layout.addWidget(type_badge)
         meta_layout.addStretch()
 
@@ -136,7 +135,7 @@ class SearchView(QWidget):
         search_row.addWidget(self.source_combo, stretch=1)
 
         # Search Button
-        self.search_btn = QPushButton("🔍 Ara")
+        self.search_btn = QPushButton("⌕ Ara")
         self.search_btn.setProperty("class", "PrimaryButton")
         self.search_btn.setCursor(QCursor(Qt.PointingHandCursor))
         self.search_btn.clicked.connect(self.start_search)
@@ -148,7 +147,7 @@ class SearchView(QWidget):
         self.recent_layout = QHBoxLayout()
         self.recent_layout.setSpacing(8)
         self.recent_label = QLabel("Son Aramalar:")
-        self.recent_label.setStyleSheet("color: #64748B; font-size: 11px;")
+        self.recent_label.setObjectName("MutedLabel")
         self.recent_layout.addWidget(self.recent_label)
         self.recent_container = QWidget()
         self.recent_container_layout = QHBoxLayout(self.recent_container)
@@ -160,7 +159,7 @@ class SearchView(QWidget):
 
         # Status & Loading Bar
         self.status_label = QLabel("Keşfetmek istediğiniz animeyi arayın.")
-        self.status_label.setStyleSheet("color: #A8B2C2; font-size: 12px; margin-top: 4px;")
+        self.status_label.setObjectName("MutedLabel")
         main_layout.addWidget(self.status_label)
 
         self.loading_bar = QProgressBar()
@@ -201,21 +200,7 @@ class SearchView(QWidget):
         self.recent_label.show()
         for query in history[:5]:
             btn = QPushButton(query)
-            btn.setStyleSheet("""
-                QPushButton {
-                    background-color: #1E2235;
-                    color: #94A3B8;
-                    border: 1px solid #2A2F45;
-                    border-radius: 6px;
-                    padding: 4px 10px;
-                    font-size: 11px;
-                }
-                QPushButton:hover {
-                    background-color: #282E47;
-                    color: #FFFFFF;
-                    border-color: #3b82f6;
-                }
-            """)
+            btn.setProperty("class", "RecentSearchChip")
             btn.setCursor(QCursor(Qt.PointingHandCursor))
             btn.clicked.connect(lambda checked, q=query: self._search_recent(q))
             self.recent_container_layout.addWidget(btn)
@@ -263,6 +248,7 @@ class SearchView(QWidget):
     def _on_results_ready(self, results):
         if self.sender() is not self.search_worker:
             return
+        self.search_worker = None
         self.loading_bar.hide()
         self.search_btn.setEnabled(True)
 
@@ -277,6 +263,7 @@ class SearchView(QWidget):
     def _on_search_error(self, err_msg):
         if self.sender() is not self.search_worker:
             return
+        self.search_worker = None
         self.loading_bar.hide()
         self.search_btn.setEnabled(True)
         self.status_label.setText(f"Kaynak yanıt vermedi: {err_msg} Başka bir kaynak seçip yeniden deneyin.")

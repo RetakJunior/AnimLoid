@@ -3,7 +3,7 @@
 from PyQt5.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton, 
     QScrollArea, QFrame, QListWidget, QListWidgetItem, 
-    QDialog, QComboBox, QMessageBox, QProgressBar
+    QDialog, QComboBox, QMessageBox, QProgressBar, QLineEdit
 )
 from PyQt5.QtCore import Qt, pyqtSignal
 from PyQt5.QtGui import QPixmap, QCursor
@@ -23,17 +23,6 @@ class ServerSelectDialog(QDialog):
         super().__init__(parent)
         self.setWindowTitle("Yayın Sunucusu Seç")
         self.setFixedSize(380, 200)
-        self.setStyleSheet("""
-            QDialog {
-                background-color: #121316;
-                border: 1px solid #292b30;
-                border-radius: 10px;
-            }
-            QLabel {
-                color: #FFFFFF;
-                font-size: 13px;
-            }
-        """)
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(20, 20, 20, 20)
@@ -75,18 +64,7 @@ class EpisodeRowWidget(QFrame):
     def __init__(self, episode_data: dict, is_watched: bool = False):
         super().__init__()
         self.episode_data = episode_data
-        self.setStyleSheet("""
-            QFrame {
-                background-color: #17191d;
-                border: 1px solid #303238;
-                border-radius: 8px;
-                padding: 4px;
-            }
-            QFrame:hover {
-                border-color: #3b82f6;
-                background-color: #202436;
-            }
-        """)
+        self.setObjectName("EpisodeRow")
 
         layout = QHBoxLayout(self)
         layout.setContentsMargins(12, 6, 12, 6)
@@ -95,10 +73,10 @@ class EpisodeRowWidget(QFrame):
         # Watched Status Icon
         status_icon = QLabel("✓" if is_watched else "●")
         if is_watched:
-            status_icon.setStyleSheet("color: #10B981; font-size: 16px; font-weight: bold;")
+            status_icon.setObjectName("StatusSuccess")
             status_icon.setToolTip("İzlendi")
         else:
-            status_icon.setStyleSheet("color: #64748B; font-size: 12px;")
+            status_icon.setObjectName("MutedLabel")
             status_icon.setToolTip("İzlenmedi")
         layout.addWidget(status_icon)
 
@@ -108,11 +86,11 @@ class EpisodeRowWidget(QFrame):
         
         label_text = f"<b>Bölüm {ep_num}</b>: {ep_title}"
         self.title_label = QLabel(label_text)
-        self.title_label.setStyleSheet("color: #F8FAFC; font-size: 13px;")
+        self.title_label.setObjectName("SecondaryLabel")
         layout.addWidget(self.title_label, stretch=1)
 
         # Download Button
-        dl_btn = QPushButton("⬇ İndir")
+        dl_btn = QPushButton("⇩ İndir")
         dl_btn.setProperty("class", "SecondaryButton")
         dl_btn.setCursor(QCursor(Qt.PointingHandCursor))
         dl_btn.clicked.connect(lambda: self.download_requested.emit(self.episode_data))
@@ -141,6 +119,11 @@ class DetailView(QWidget):
         self.current_source = config.get("scraping_source", "animecix")
         self._pending_source = None
         self._expected_cover_url = None
+        self._all_episodes = []
+        self._filtered_episodes = []
+        self._completed_eps = set()
+        self._rendered_count = 0
+        self._chunk_size = 60
         self.init_ui()
 
     def init_ui(self):
@@ -157,7 +140,7 @@ class DetailView(QWidget):
         top_row.addWidget(self.back_btn)
 
         self.header_title = QLabel("Anime Detayları")
-        self.header_title.setStyleSheet("color: #FFFFFF; font-size: 16px; font-weight: bold;")
+        self.header_title.setObjectName("ViewTitle")
         top_row.addWidget(self.header_title)
         top_row.addStretch()
 
@@ -191,7 +174,7 @@ class DetailView(QWidget):
         self.poster_label = QLabel()
         self.poster_label.setFixedSize(160, 230)
         self.poster_label.setAlignment(Qt.AlignCenter)
-        self.poster_label.setStyleSheet("background-color: #17191d; border-radius: 6px; color: #737780;")
+        self.poster_label.setObjectName("PosterPlaceholder")
         self.poster_label.setText("Yükleniyor...")
         header_card_layout.addWidget(self.poster_label)
 
@@ -200,7 +183,7 @@ class DetailView(QWidget):
         info_layout.setSpacing(8)
 
         self.title_label = QLabel("Anime Başlığı")
-        self.title_label.setStyleSheet("color: #FFFFFF; font-size: 20px; font-weight: bold;")
+        self.title_label.setObjectName("DetailTitle")
         self.title_label.setWordWrap(True)
         info_layout.addWidget(self.title_label)
 
@@ -211,7 +194,7 @@ class DetailView(QWidget):
 
         # Synopsis
         self.desc_label = QLabel("Açıklama yükleniyor...")
-        self.desc_label.setStyleSheet("color: #CBD5E1; font-size: 13px; line-height: 1.4;")
+        self.desc_label.setObjectName("SecondaryLabel")
         self.desc_label.setWordWrap(True)
         self.desc_label.setAlignment(Qt.AlignTop | Qt.AlignLeft)
         info_layout.addWidget(self.desc_label, stretch=1)
@@ -222,12 +205,12 @@ class DetailView(QWidget):
         # Episodes Section Title
         ep_header = QHBoxLayout()
         self.episodes_count_label = QLabel("Bölümler")
-        self.episodes_count_label.setStyleSheet("color: #FFFFFF; font-size: 16px; font-weight: bold;")
+        self.episodes_count_label.setObjectName("SectionTitle")
         ep_header.addWidget(self.episodes_count_label)
         ep_header.addStretch()
 
         source_label = QLabel("Kaynak")
-        source_label.setStyleSheet("color: #94A3B8; font-size: 12px;")
+        source_label.setObjectName("MutedLabel")
         ep_header.addWidget(source_label)
         self.source_combo = QComboBox()
         self.source_combo.setMinimumWidth(150)
@@ -244,18 +227,63 @@ class DetailView(QWidget):
 
         self.content_layout.addLayout(ep_header)
 
+        # Episode Filter Bar (Season + Quick Episode Search)
+        self.filter_bar = QHBoxLayout()
+        self.filter_bar.setSpacing(8)
+        self.season_filter = QComboBox()
+        self.season_filter.addItem("Tüm Sezonlar", None)
+        self.season_filter.currentIndexChanged.connect(self._apply_episode_filters)
+        self.filter_bar.addWidget(self.season_filter)
+
+        self.ep_search_input = QLineEdit()
+        self.ep_search_input.setPlaceholderText("Bölüm no veya isim ara...")
+        self.ep_search_input.setClearButtonEnabled(True)
+        self.ep_search_input.textChanged.connect(self._apply_episode_filters)
+        self.filter_bar.addWidget(self.ep_search_input, stretch=1)
+        self.content_layout.addLayout(self.filter_bar)
+
         # Episodes Container
         self.episodes_container = QVBoxLayout()
         self.episodes_container.setSpacing(8)
         self.content_layout.addLayout(self.episodes_container)
 
+        # Load More Episodes Row (for long series like One Piece)
+        self.ep_more_row = QHBoxLayout()
+        self.ep_more_btn = QPushButton("Sonraki Bölümleri Göster")
+        self.ep_more_btn.setProperty("class", "SecondaryButton")
+        self.ep_more_btn.setCursor(QCursor(Qt.PointingHandCursor))
+        self.ep_more_btn.clicked.connect(self._render_next_episode_chunk)
+        self.ep_more_btn.hide()
+        self.ep_more_row.addWidget(self.ep_more_btn)
+
+        self.ep_all_btn = QPushButton("Tümünü Göster")
+        self.ep_all_btn.setProperty("class", "SecondaryButton")
+        self.ep_all_btn.setCursor(QCursor(Qt.PointingHandCursor))
+        self.ep_all_btn.clicked.connect(self._render_all_remaining_episodes)
+        self.ep_all_btn.hide()
+        self.ep_more_row.addWidget(self.ep_all_btn)
+        self.ep_more_row.addStretch()
+        self.content_layout.addLayout(self.ep_more_row)
+
         self.scroll_area.setWidget(self.content_widget)
         main_layout.addWidget(self.scroll_area, stretch=1)
 
-    def load_anime(self, anime_data: dict, source_name: str = None):
+    def load_anime(self, anime_data: dict, source_name: str = None, force_refresh: bool = False):
         # Ignore a slower source-switch search if the user opened another title.
         self.alternate_worker = None
         self._pending_source = None
+        self._all_episodes = []
+        self._filtered_episodes = []
+        self._rendered_count = 0
+        self.ep_more_btn.hide()
+        self.ep_all_btn.hide()
+        self.ep_search_input.blockSignals(True)
+        self.ep_search_input.clear()
+        self.ep_search_input.blockSignals(False)
+        self.season_filter.blockSignals(True)
+        self.season_filter.clear()
+        self.season_filter.addItem("Tüm Sezonlar", None)
+        self.season_filter.blockSignals(False)
         self.current_anime = anime_data
         self.current_source = source_name or anime_data.get("source") or config.get("scraping_source", "animecix")
         config.set("scraping_source", self.current_source)
@@ -299,7 +327,7 @@ class DetailView(QWidget):
         slug = anime_data.get("slug") or anime_data.get("id")
         source = self.current_source
 
-        self.details_worker = DetailsWorker(slug, source)
+        self.details_worker = DetailsWorker(slug, source, force_refresh=force_refresh)
         self.details_worker.details_ready.connect(self._on_details_ready, Qt.QueuedConnection)
         self.details_worker.error_occurred.connect(self._on_details_error, Qt.QueuedConnection)
         start_background_worker(self, self.details_worker)
@@ -321,7 +349,7 @@ class DetailView(QWidget):
         if source != self.current_source:
             self._search_in_alternate_source(source)
             return
-        self.load_anime(self.current_anime, source)
+        self.load_anime(self.current_anime, source, force_refresh=True)
 
     def _search_in_alternate_source(self, source):
         title = self.current_anime.get("title") or self.current_anime.get("name") or ""
@@ -343,6 +371,7 @@ class DetailView(QWidget):
     def _on_alternate_results(self, results):
         if self.sender() is not self.alternate_worker:
             return
+        self.alternate_worker = None
         self.loading_bar.hide()
         if not results:
             source = self._pending_source or self.current_source
@@ -363,6 +392,7 @@ class DetailView(QWidget):
     def _on_alternate_error(self, message):
         if self.sender() is not self.alternate_worker:
             return
+        self.alternate_worker = None
         self._show_alternate_error(message)
 
     def _show_alternate_error(self, message):
@@ -384,6 +414,7 @@ class DetailView(QWidget):
     def _on_details_ready(self, details: dict):
         if self.sender() is not self.details_worker:
             return
+        self.details_worker = None
         self.loading_bar.hide()
         self.details_data = details
 
@@ -399,20 +430,20 @@ class DetailView(QWidget):
 
         year = details.get("year")
         if year:
-            yb = QLabel(f"📅 {year}")
-            yb.setStyleSheet("background-color: #202226; color: #a1a1aa; border-radius: 4px; padding: 2px 8px; font-size: 11px;")
+            yb = QLabel(f"• {year}")
+            yb.setProperty("class", "Badge")
             self.tags_layout.addWidget(yb)
 
         status = details.get("status")
         if status:
             sb = QLabel(f"● {status}")
-            sb.setStyleSheet("background-color: rgba(16, 185, 129, 0.2); color: #34D399; border-radius: 4px; padding: 2px 8px; font-size: 11px; font-weight: bold;")
+            sb.setProperty("class", "BadgeSuccess")
             self.tags_layout.addWidget(sb)
 
         genres = details.get("genres", [])
         for g in genres[:4]:
             gb = QLabel(str(g))
-            gb.setStyleSheet("background-color: #172554; color: #93c5fd; border-radius: 4px; padding: 2px 8px; font-size: 11px;")
+            gb.setProperty("class", "BadgeAccent")
             self.tags_layout.addWidget(gb)
 
         self.tags_layout.addStretch()
@@ -442,19 +473,90 @@ class DetailView(QWidget):
 
         slug = details.get("slug") or details.get("id") or self.current_anime.get("slug")
         progress = progress_tracker.get_anime_progress(slug)
-        completed_eps = set(progress.get("completed", []))
+        self._completed_eps = set(progress.get("completed", []))
+        self._all_episodes = episodes
 
-        for ep in episodes:
-            ep_num = ep.get("number") or ep.get("ep_num") or 1
-            is_watched = ep_num in completed_eps
-            row = EpisodeRowWidget(ep, is_watched=is_watched)
-            row.play_requested.connect(self._on_play_requested)
-            row.download_requested.connect(self._on_download_requested)
-            self.episodes_container.addWidget(row)
+        seasons = sorted({int(ep.get("season") or 1) for ep in episodes})
+        self.season_filter.blockSignals(True)
+        self.season_filter.clear()
+        self.season_filter.addItem(f"Tüm Sezonlar ({len(episodes)})", None)
+        for s in seasons:
+            count_s = sum(1 for ep in episodes if int(ep.get("season") or 1) == s)
+            self.season_filter.addItem(f"Sezon {s} ({count_s})", s)
+        self.season_filter.blockSignals(False)
+        self.season_filter.setVisible(len(seasons) > 1)
+
+        self._apply_episode_filters()
+
+    def _clear_episode_rows(self):
+        while self.episodes_container.count():
+            item = self.episodes_container.takeAt(0)
+            if item.widget():
+                item.widget().deleteLater()
+
+    def _apply_episode_filters(self):
+        if not self._all_episodes:
+            return
+        selected_season = self.season_filter.currentData()
+        query = self.ep_search_input.text().strip().lower()
+
+        filtered = []
+        for ep in self._all_episodes:
+            if selected_season is not None and int(ep.get("season") or 1) != int(selected_season):
+                continue
+            if query:
+                ep_num = str(ep.get("number") or ep.get("ep_num") or "")
+                ep_title = str(ep.get("title") or ep.get("name") or "").lower()
+                if query not in ep_num and query not in ep_title:
+                    continue
+            filtered.append(ep)
+
+        self._filtered_episodes = filtered
+        self._rendered_count = 0
+        self._clear_episode_rows()
+        self._render_next_episode_chunk()
+
+    def _render_next_episode_chunk(self):
+        end = min(len(self._filtered_episodes), self._rendered_count + self._chunk_size)
+        self._append_episode_range(self._rendered_count, end)
+
+    def _render_all_remaining_episodes(self):
+        self._append_episode_range(self._rendered_count, len(self._filtered_episodes))
+
+    def _append_episode_range(self, start: int, end: int):
+        if start >= end:
+            self._update_more_buttons()
+            return
+        self.content_widget.setUpdatesEnabled(False)
+        try:
+            for ep in self._filtered_episodes[start:end]:
+                ep_num = ep.get("number") or ep.get("ep_num") or 1
+                is_watched = ep_num in self._completed_eps
+                row = EpisodeRowWidget(ep, is_watched=is_watched)
+                row.play_requested.connect(self._on_play_requested)
+                row.download_requested.connect(self._on_download_requested)
+                self.episodes_container.addWidget(row)
+            self._rendered_count = end
+        finally:
+            self.content_widget.setUpdatesEnabled(True)
+        self._update_more_buttons()
+
+    def _update_more_buttons(self):
+        remaining = len(self._filtered_episodes) - self._rendered_count
+        if remaining > 0:
+            next_batch = min(remaining, self._chunk_size)
+            self.ep_more_btn.setText(f"Sonraki {next_batch} Bölümü Göster ({remaining} kaldı)")
+            self.ep_more_btn.show()
+            self.ep_all_btn.setText(f"Tümünü Göster (+{remaining})")
+            self.ep_all_btn.show()
+        else:
+            self.ep_more_btn.hide()
+            self.ep_all_btn.hide()
 
     def _on_details_error(self, err_msg):
         if self.sender() is not self.details_worker:
             return
+        self.details_worker = None
         self.loading_bar.hide()
         self.desc_label.setText(f"Hata: {err_msg}")
         self.episodes_count_label.setText("Bölümler yüklenemedi")
@@ -484,6 +586,7 @@ class DetailView(QWidget):
         worker = self.sender()
         if worker is not self.streams_worker:
             return
+        self.streams_worker = None
         episode_data = worker.property("episode_data") or {}
         self.loading_bar.hide()
         if not links:
@@ -523,6 +626,7 @@ class DetailView(QWidget):
     def _on_streams_error(self, err_msg):
         if self.sender() is not self.streams_worker:
             return
+        self.streams_worker = None
         self.loading_bar.hide()
         QMessageBox.warning(self, "Yayın Hatası", f"Yayın alınırken hata oluştu: {err_msg}")
 

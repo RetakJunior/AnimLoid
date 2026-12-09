@@ -18,6 +18,7 @@ setuptools
 wheel
 py7zr
 pypresence
+browser-cookie3
 
 # dev
 pytest>=7.0.0
