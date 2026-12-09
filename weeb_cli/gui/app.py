@@ -135,7 +135,7 @@ class AnimLoidApp(QMainWindow):
         app_title.setObjectName("LogoTitle")
         title_box.addWidget(app_title)
 
-        app_sub = QLabel("v2.7.4 • Anime izle")
+        app_sub = QLabel("v2.7.5 • Anime izle")
         app_sub.setObjectName("LogoSubtitle")
         title_box.addWidget(app_sub)
 
